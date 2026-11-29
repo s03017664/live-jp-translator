@@ -57,7 +57,7 @@ object GeminiApi {
         val genCfg = JSONObject().apply {
             put("temperature", 0.15)
             put("responseMimeType", "application/json")
-            if (s.model.startsWith("gemini-2.5")) {
+            if (!s.model.contains("pro")) {
                 put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
             }
         }
@@ -110,7 +110,7 @@ object GeminiApi {
 
         val genCfg = JSONObject().apply {
             put("temperature", 0.3)
-            if (s.model.startsWith("gemini-2.5")) {
+            if (!s.model.contains("pro")) {
                 put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
             }
         }
@@ -204,7 +204,7 @@ object GeminiApi {
         val genCfg = JSONObject().apply {
             put("temperature", 0.35)
             put("responseMimeType", "application/json")
-            if (s.model.startsWith("gemini-2.5")) {
+            if (!s.model.contains("pro")) {
                 put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
             }
         }
@@ -240,7 +240,7 @@ object GeminiApi {
 
         val genCfg = JSONObject().apply {
             put("temperature", 0.4)
-            if (s.model.startsWith("gemini-2.5")) {
+            if (!s.model.contains("pro")) {
                 put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
             }
         }
@@ -325,7 +325,7 @@ object GeminiApi {
             val conn = (URL("$endpoint?key=$cleanKey").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 setRequestProperty("Content-Type", "application/json")
-                connectTimeout = 9000
+                connectTimeout = 5000
                 readTimeout = 15000
                 doOutput = true
             }
@@ -398,8 +398,8 @@ object GeminiApi {
             requestMethod = "POST"
             setRequestProperty("Content-Type", "application/json")
             setRequestProperty("Connection", "keep-alive")
-            connectTimeout = 9000
-            readTimeout = 18000
+            connectTimeout = 5000
+            readTimeout = 10000
             doOutput = true
         }
         conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }

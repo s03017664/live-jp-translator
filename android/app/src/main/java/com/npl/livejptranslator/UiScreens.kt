@@ -244,7 +244,7 @@ fun MainAppScreen(
             TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("直播即時譯 v1.8.2", fontWeight = FontWeight.Bold)
+                        Text("直播即時譯 v1.8.3", fontWeight = FontWeight.Bold)
                         AssistChip(
                             onClick = { showBalanceDialog = true },
                             label = {

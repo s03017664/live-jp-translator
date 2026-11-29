@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>直播即時譯 v1.8.2</title>
+  <title>直播即時譯 v1.8.3</title>
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" href="icon.svg" type="image/svg+xml" />
   <style>
@@ -45,7 +45,7 @@
 </head>
 <body>
   <header>
-    <div class="brand"><img src="icon.svg" width="28" height="28" alt="icon" />直播即時譯 v1.8.2</div>
+    <div class="brand"><img src="icon.svg" width="28" height="28" alt="icon" />直播即時譯 v1.8.3</div>
     <div class="row" style="margin:0">
       <button class="sec" onclick="toggleTheme()">深淺色</button>
       <button class="sec" onclick="exportJson()">匯出 JSON</button>
@@ -662,14 +662,14 @@ ${ans}`);
           else onset = 0;
         } else {
           utterance.push(input); utterMs += frameMs; silenceMs = isSpeech ? 0 : silenceMs + frameMs;
-          const pauseTrig = smartVad.checked && silenceMs >= 350 && utterMs >= 1000;
-          const maxTrig = utterMs >= 5000;
+          const pauseTrig = smartVad.checked && silenceMs >= 300 && utterMs >= 900;
+          const maxTrig = utterMs >= 4000;
           if (pauseTrig || maxTrig) {
             const { b64, durSec } = encodeWav16k(utterance, audioCtx.sampleRate);
-            const keepFrames = overlapOn.checked ? Math.ceil((maxTrig ? 500 : 250) / frameMs) : 0;
+            const keepFrames = overlapOn.checked ? Math.ceil((maxTrig ? 400 : 200) / frameMs) : 0;
             carryOver = keepFrames > 0 ? utterance.slice(-keepFrames) : [];
             utterance = []; hasSpoken = false; onset = 0; silenceMs = 0; utterMs = 0;
-            translateAudio(b64, durSec, pauseTrig ? '停頓斷句' : '重疊切段');
+            enqueueWebAudio(b64, durSec, pauseTrig ? '停頓斷句' : '重疊切段');
           }
         }
       };
@@ -721,6 +721,34 @@ ${ans}`);
       }
     }
 
+    let webPendingChunk = null;
+    let webTranslating = false;
+    function enqueueWebAudio(b64, durSec, reason) {
+      if (webPendingChunk) {
+        status.textContent = '⚡ 跳過積壓舊句，直追最新…';
+        syncPipWindow(undefined, undefined, status.textContent);
+      }
+      webPendingChunk = { b64, durSec, reason, ts: Date.now() };
+      drainWebQueue();
+    }
+    async function drainWebQueue() {
+      if (webTranslating) return;
+      webTranslating = true;
+      try {
+        while (webPendingChunk) {
+          const job = webPendingChunk;
+          webPendingChunk = null;
+          if (Date.now() - job.ts > 6500) {
+            status.textContent = '⚡ 已丟棄過期音訊，緊貼直播…';
+            continue;
+          }
+          await translateAudio(job.b64, job.durSec, job.reason);
+        }
+      } finally {
+        webTranslating = false;
+      }
+    }
+
     async function translateAudio(b64, durSec, reason) {
       status.textContent = `● ${reason}，AI 翻譯中…`;
       syncPipWindow(undefined, undefined, status.textContent);
@@ -731,7 +759,7 @@ ${ans}`);
       const profHint = prof ? `主播：${prof.name}；專屬詞庫：${prof.glossary}` : '';
       const prompt = `你是專業直播即時口譯員。來源語言：${LANG_HINT[sourceLanguage.value]}。${styleText}\n${furiHint}開頭若有約0.5秒重疊緩衝聲音且已在前文出現，請自然銜接勿重複。\n${profHint}\n全域詞庫：${glossary.value}\n前文：${ctx}\n只輸出單一 JSON 物件（不要陣列）：{"orig":"聽寫原文","trans":"翻譯結果"}，若無清晰人聲輸出 {"orig":"","trans":"SILENT"}`;
       const genCfg = { temperature: 0.15, responseMimeType: 'application/json' };
-      if (model.value.startsWith('gemini-2.5')) genCfg.thinkingConfig = { thinkingBudget: 0 };
+      if (!model.value.includes('pro')) genCfg.thinkingConfig = { thinkingBudget: 0 };
       try {
         const res = await fetch(`${baseUrl.value.replace(/\/$/,'')}/v1beta/models/${model.value}:generateContent?key=${apiKey.value.trim()}`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },

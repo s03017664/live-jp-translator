@@ -34,6 +34,8 @@ import kotlinx.coroutines.sync.withLock
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
@@ -47,8 +49,21 @@ class TranslationService : Service() {
         private const val CHANNEL_ID = "live_jp_channel"
     }
 
+    private data class PendingAudioChunk(
+        val id: Long,
+        val capturedAtMs: Long,
+        val pcmBytes: ByteArray,
+        val durationSec: Int,
+        val reason: String,
+        val settingsSnapshot: AppSettings,
+        val profileSnapshot: StreamerProfile?
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val apiMutex = Mutex()
+    private val chunkSeq = AtomicLong(0L)
+    private val latestPendingChunk = AtomicReference<PendingAudioChunk?>(null)
+    private val workerRunning = AtomicBoolean(false)
     private val isVoiceReplying = AtomicBoolean(false)
 
     private var mediaProjection: MediaProjection? = null
@@ -166,7 +181,7 @@ class TranslationService : Service() {
 
         val profileTag = TranslatorState.activeProfile()?.name?.let { " · $it" } ?: ""
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("直播即時譯 v1.8.2 運作中")
+            .setContentTitle("直播即時譯 v1.8.3 運作中")
             .setContentText("即時翻譯：${settings.sourceLanguage.label}$profileTag")
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .build()
@@ -1013,36 +1028,94 @@ class TranslationService : Service() {
         settingsSnapshot: AppSettings,
         profileSnapshot: StreamerProfile?
     ) {
-        scope.launch {
-            apiMutex.withLock {
-                updateOverlayUi("● $reason，翻譯中…", null, null)
-                val wavBytes = addWavHeader(pcmBytes, 16000)
-                val result = GeminiApi.translateAudio(this@TranslationService, wavBytes, durationSec, settingsSnapshot, profileSnapshot, TranslatorState.history.value)
-                result.onSuccess { (orig, trans) ->
-                    if (trans.isNotBlank() && trans != "SILENT") {
-                        TranslatorState.addItem(
-                            TranscriptItem(
-                                original = orig,
-                                translated = trans,
-                                langCode = settingsSnapshot.sourceLanguage.shortCode,
-                                profileName = profileSnapshot?.name ?: ""
-                            )
-                        )
-                        StorageHelper.saveHistory(this@TranslationService)
-                        val latestCfg = TranslatorState.settings.value
-                        if (latestCfg.liveDubbing && !TranslatorState.isPaused.value) {
-                            TtsManager.speakDubbing(this@TranslationService, trans, latestCfg)
+        val nextId = chunkSeq.incrementAndGet()
+        val prev = latestPendingChunk.getAndSet(
+            PendingAudioChunk(
+                id = nextId,
+                capturedAtMs = System.currentTimeMillis(),
+                pcmBytes = pcmBytes,
+                durationSec = durationSec,
+                reason = reason,
+                settingsSnapshot = settingsSnapshot,
+                profileSnapshot = profileSnapshot
+            )
+        )
+        if (prev != null) {
+            updateOverlayUi("⚡ 跳過積壓舊句，直追最新…", null, null)
+        }
+        if (workerRunning.compareAndSet(false, true)) {
+            scope.launch {
+                try {
+                    while (true) {
+                        val chunk = latestPendingChunk.getAndSet(null) ?: break
+                        val ageMs = System.currentTimeMillis() - chunk.capturedAtMs
+                        if (ageMs > 6500L) {
+                            updateOverlayUi("⚡ 已丟棄過期音訊（${ageMs / 1000}s）", null, null)
+                            continue
                         }
-                        val pTag = profileSnapshot?.name?.take(5)?.let { "·$it" } ?: ""
-                        updateOverlayUi("● ${settingsSnapshot.sourceLanguage.shortCode}$pTag", orig, trans, resetStar = true)
-                    } else {
-                        updateOverlayUi("● 智能聆聽中…", null, null)
+                        apiMutex.withLock {
+                            updateOverlayUi("● ${chunk.reason}，極速翻譯中…", null, null)
+                            val wavBytes = addWavHeader(chunk.pcmBytes, 16000)
+                            val result = GeminiApi.translateAudio(
+                                this@TranslationService,
+                                wavBytes,
+                                chunk.durationSec,
+                                chunk.settingsSnapshot,
+                                chunk.profileSnapshot,
+                                TranslatorState.history.value
+                            )
+                            result.onSuccess { (orig, trans) ->
+                                if (trans.isNotBlank() && trans != "SILENT") {
+                                    TranslatorState.addItem(
+                                        TranscriptItem(
+                                            original = orig,
+                                            translated = trans,
+                                            langCode = chunk.settingsSnapshot.sourceLanguage.shortCode,
+                                            profileName = chunk.profileSnapshot?.name ?: ""
+                                        )
+                                    )
+                                    StorageHelper.saveHistory(this@TranslationService)
+                                    val latestCfg = TranslatorState.settings.value
+                                    if (latestCfg.liveDubbing && !TranslatorState.isPaused.value) {
+                                        TtsManager.speakDubbing(this@TranslationService, trans, latestCfg)
+                                    }
+                                    val pTag = chunk.profileSnapshot?.name?.take(5)?.let { "·$it" } ?: ""
+                                    updateOverlayUi("● ${chunk.settingsSnapshot.sourceLanguage.shortCode}$pTag", orig, trans, resetStar = true)
+                                } else {
+                                    updateOverlayUi("● 智能聆聽中…", null, null)
+                                }
+                            }.onFailure { err ->
+                                val fullMsg = err.message ?: "未知錯誤"
+                                TranslatorState.lastApiError.value = fullMsg
+                                val headline = fullMsg.lineSequence().firstOrNull()?.take(36) ?: "API 錯誤"
+                                updateOverlayUi("⚠ $headline", "完整錯誤（可到主控台複製）", fullMsg)
+                            }
+                        }
                     }
-                }.onFailure { err ->
-                    val fullMsg = err.message ?: "未知錯誤"
-                    TranslatorState.lastApiError.value = fullMsg
-                    val headline = fullMsg.lineSequence().firstOrNull()?.take(36) ?: "API 錯誤"
-                    updateOverlayUi("⚠ $headline", "完整錯誤（可到主控台複製）", fullMsg)
+                } finally {
+                    workerRunning.set(false)
+                    if (latestPendingChunk.get() != null && workerRunning.compareAndSet(false, true)) {
+                        scope.launch {
+                            // Drain any chunk queued right at worker exit
+                            while (true) {
+                                val c = latestPendingChunk.getAndSet(null) ?: break
+                                if (System.currentTimeMillis() - c.capturedAtMs > 6500L) continue
+                                apiMutex.withLock {
+                                    val wav = addWavHeader(c.pcmBytes, 16000)
+                                    GeminiApi.translateAudio(this@TranslationService, wav, c.durationSec, c.settingsSnapshot, c.profileSnapshot, TranslatorState.history.value)
+                                        .onSuccess { (o, t) ->
+                                            if (t.isNotBlank() && t != "SILENT") {
+                                                TranslatorState.addItem(TranscriptItem(original = o, translated = t, langCode = c.settingsSnapshot.sourceLanguage.shortCode, profileName = c.profileSnapshot?.name ?: ""))
+                                                StorageHelper.saveHistory(this@TranslationService)
+                                                val pTag = c.profileSnapshot?.name?.take(5)?.let { "·$it" } ?: ""
+                                                updateOverlayUi("● ${c.settingsSnapshot.sourceLanguage.shortCode}$pTag", o, t, resetStar = true)
+                                            }
+                                        }
+                                }
+                            }
+                            workerRunning.set(false)
+                        }
+                    }
                 }
             }
         }
@@ -1085,6 +1158,7 @@ class TranslationService : Service() {
         isVoiceReplying.set(false)
         voiceReplyJob?.cancel()
         captureJob?.cancel()
+        latestPendingChunk.set(null)
         TtsManager.stop()
         mediaButtonReceiver?.let {
             runCatching { unregisterReceiver(it) }
